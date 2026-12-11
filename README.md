@@ -156,9 +156,12 @@ src/store.js       JSON-file state: balance, policy, audit, diary, pending
 src/rulesParser.js Teaches rules from plain language ("ask me first above
                    $15, no subscriptions, games max $20 a month") into the
                    structured fields below — deterministic, no LLM.
-test/              42 node:test tests: policy engine, rules parser,
+src/kite.js        Kite layer: x402 quote parsing + policy-gated payment
+                   via Kite Agent Passport (kpass CLI) — see below.
+test/              52 node:test tests: policy engine, rules parser,
                    planner (28 pre-existing) + SERV client, trace shape,
-                   separation-of-powers gating, end-to-end (14 new)
+                   separation-of-powers gating, end-to-end (14) + Kite
+                   x402 gating (10)
 ```
 
 ### The policy engine
@@ -166,3 +169,65 @@ test/              42 node:test tests: policy engine, rules parser,
 Owner rules are structured fields — set either with the form in the UI or by
 typing them in plain words ("Teach Jaja in plain
 ...[truncated 3396 chars]
+## Kite layer — Jaja pays x402 services through Kite Agent Passport
+
+Built for the **Kite × SERV Builder Rewards** program (Dec 2026 – Feb
+2027): SERV Graphs orchestrate, **Kite** is the payment/identity layer.
+[Kite Agent Passport](https://docs.gokite.ai/passport) gives an agent an
+identity, a funded wallet, and owner-approved **spending sessions**
+(budget, per-transaction limit, TTL); the agent then pays
+[x402](https://docs.gokite.ai/passport/seller) services on the owner's
+behalf. AIJajan wires that into its separation of powers instead of
+around it:
+
+```
+  Jaja requests a paid service
+        │  HTTP 402 + x402 terms (accepts[], scheme "exact")
+        ▼
+  Policy engine judges the quoted price — ALLOW / ASK / BLOCK, rule cited
+        │  ALLOW only; ASK and BLOCK never reach the payment step
+        ▼
+  kpass session execute --url <service> --method GET
+        (inside the spending session the owner approved with a passkey)
+```
+
+- **The session envelope mirrors the policy.** `sessionPlan()` derives
+  the `kpass session create` request from the owner's rules:
+  per-transaction limit = the auto-allow ceiling (`maxPerPurchase`),
+  total budget = the weekly allowance, TTL 24h, asset USDC — so the
+  Kite session and the policy engine can never disagree about what
+  Jaja may spend alone. `GET /api/kite/status` shows the current plan.
+- **Quotes are verified before they are judged.** `parsePaymentRequired()`
+  accepts only `exact`-scheme terms on Passport-supported networks
+  (Base, Polygon, Avalanche, Tempo, Solana, Robinhood, Arc) with an
+  integer `maxAmountRequired`, a `payTo`, and an `asset`; anything else
+  is refused, never paid. Prices convert from USDC smallest units
+  (6 decimals) to USD for the policy engine.
+- **Mock mode is honest.** Without `KITE_PASSPORT_ENABLED=1`, quotes and
+  verdicts are real but nothing executes: the result is
+  `outcome: "authorized-mock", executed: false`, the balance does not
+  move, and the audit log says no money moved. The demo keeps working
+  with zero Kite setup, exactly like `SERV_MOCK` / `PAYPAL_MOCK`.
+- **No secrets in the repo.** Passport auth is the `kpass` CLI's own
+  passkey session, configured outside the app; the app only shells out
+  to `kpass session execute` (argv array, never a shell string).
+
+Try it: `POST /api/kite/pay-service {"url": "https://…/paid-endpoint"}`
+— Jaja fetches the x402 quote, the policy engine verdicts it, and the
+response + audit log show the quote, the rule cited, and whether a
+payment actually executed.
+
+### Kite configuration
+
+| Env var | Meaning |
+|---|---|
+| `KITE_PASSPORT_ENABLED=1` | Go live: ALLOWed x402 payments execute via the `kpass` CLI. Unset = mock (no execution). |
+| `KITE_AGENT_ID` | Jaja's registered Kite Passport agent id (display/audit identity). |
+| `KITE_AGENT_NAME` | Display name for the agent identity (default `Jaja (AIJajan)`). |
+| `KITE_KPASS_BIN` | Path to the `kpass` binary if it is not on `PATH`. |
+| `KITE_ASSET_DECIMALS` | Settlement asset decimals for quote conversion (default 6, USDC). |
+
+Going live additionally requires the one-time Passport setup from the
+official docs — install the CLI, sign in, register the agent, fund the
+wallet with USDC, and approve a spending session with your passkey:
+https://docs.gokite.ai/passport/payments

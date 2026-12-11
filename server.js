@@ -38,9 +38,11 @@ const agent = require('./src/agent');
 const { ITEMS } = require('./src/catalog');
 const { createPayPalClient } = require('./src/paypal');
 const { createServClient } = require('./src/serv');
+const { createKiteClient } = require('./src/kite');
 
 const paypal = createPayPalClient();
 const serv = createServClient();
+const kite = createKiteClient();
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -61,7 +63,8 @@ function publicState(state) {
     spentTotal: state.spentTotal,
     catalog: ITEMS,
     servTrace: state.lastTrace || null,
-    modes: { paypal: paypal.mode, serv: serv.mode, ai: process.env.GEMINI_API_KEY ? 'gemini' : 'mock' },
+    modes: { paypal: paypal.mode, serv: serv.mode, kite: kite.mode, ai: process.env.GEMINI_API_KEY ? 'gemini' : 'mock' },
+    kite: { mode: kite.mode, identity: kite.identity },
   };
 }
 
@@ -86,7 +89,7 @@ async function executePayment(state, item, verdict) {
 
 app.get('/api/health', (req, res) => {
   const state = store.load();
-  res.json({ ok: true, paypalMode: paypal.mode, servMode: serv.mode, aiMode: process.env.GEMINI_API_KEY ? 'gemini' : 'mock', balance: state.balance, frozen: state.frozen });
+  res.json({ ok: true, paypalMode: paypal.mode, servMode: serv.mode, kiteMode: kite.mode, aiMode: process.env.GEMINI_API_KEY ? 'gemini' : 'mock', balance: state.balance, frozen: state.frozen });
 });
 
 app.get('/api/state', (req, res) => {
@@ -350,6 +353,62 @@ app.post('/api/freeze', (req, res) => {
   store.audit(state, state.frozen ? 'freeze' : 'unfreeze', state.frozen ? 'Kill switch ON — Jaja is frozen.' : 'Kill switch OFF — Jaja may shop again.');
   store.save(state);
   res.json(publicState(state));
+});
+
+// --- Kite layer -------------------------------------------------------
+// Jaja pays x402 services through Kite Agent Passport, but only after
+// the policy engine ALLOWs the quoted price. The spending-session
+// envelope is derived from the owner's policy (see src/kite.js).
+
+app.get('/api/kite/status', (req, res) => {
+  const state = store.load();
+  res.json({
+    mode: kite.mode,
+    identity: kite.identity,
+    sessionPlan: kite.sessionPlan(state.policy),
+    note: kite.mode === 'live'
+      ? 'Kite Passport enabled: ALLOWed x402 payments execute via the kpass CLI inside the owner-approved spending session.'
+      : 'Kite Passport not configured: quotes and policy verdicts are real, but no payment executes (set KITE_PASSPORT_ENABLED=1 with the kpass CLI signed in to go live).',
+  });
+});
+
+app.post('/api/kite/pay-service', async (req, res) => {
+  const url = String((req.body || {}).url || '').trim();
+  let parsed;
+  try { parsed = new URL(url); } catch { return res.status(400).json({ error: 'A valid service URL is required.' }); }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return res.status(400).json({ error: 'Service URL must be http(s).' });
+  }
+  const state = store.load();
+  try {
+    const result = await kite.payService(url, policyCtx(state));
+    if (result.outcome === 'free') {
+      store.audit(state, 'kite-quote', `Service ${parsed.hostname} answered free (HTTP 200) — no x402 payment needed.`);
+    } else {
+      const { terms } = result.quote;
+      store.audit(state, 'kite-quote',
+        `x402 quote from ${parsed.hostname}: $${terms.priceUsd.toFixed(6)} USDC on ${terms.network} (scheme ${terms.scheme}, payTo ${terms.payTo}). Policy verdict: ${result.verdict.decision} — rule "${result.verdict.rule}".`,
+        { rule: result.verdict.rule });
+      if (result.outcome === 'paid') {
+        state.balance = store.round2(state.balance - result.purchase.price);
+        store.recordSpend(state, result.purchase);
+        store.audit(state, 'kite-payment',
+          `Paid $${result.purchase.price.toFixed(6)} USDC via Kite Passport for "${result.purchase.name}" (${parsed.hostname}).`,
+          { amount: -result.purchase.price, rule: result.verdict.rule });
+      } else if (result.outcome === 'authorized-mock') {
+        store.audit(state, 'kite-payment',
+          `Policy ALLOWed the $${result.purchase.price.toFixed(6)} x402 payment to ${parsed.hostname}, but Kite Passport is not configured — nothing was executed and no money moved.`,
+          { rule: result.verdict.rule });
+      }
+    }
+    store.save(state);
+    return res.json({ ...result, state: publicState(state) });
+  } catch (err) {
+    console.error(err);
+    store.audit(state, 'kite-error', `x402 service call to ${parsed.hostname} failed: ${String(err.message || err).slice(0, 140)} — no money moved.`);
+    store.save(state);
+    return res.status(502).json({ error: `Kite x402 call failed — no money moved. (${String(err.message || err).slice(0, 160)})`, state: publicState(state) });
+  }
 });
 
 app.post('/api/reset', (req, res) => {

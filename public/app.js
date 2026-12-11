@@ -27,6 +27,7 @@ function render(state) {
   $('balance').classList.toggle('low', state.balance < 5);
   $('paypalMode').textContent = 'PayPal: ' + state.modes.paypal;
   $('servMode').textContent = 'SERV Reasoning: ' + (state.modes.serv || 'mock');
+  $('kiteMode').textContent = 'Kite Passport: ' + (state.modes.kite || 'mock');
   $('aiMode').textContent = 'AI: ' + state.modes.ai;
   $('frozenBadge').classList.toggle('hidden', !state.frozen);
   $('freezeToggle').checked = state.frozen;
